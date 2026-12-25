@@ -6,10 +6,17 @@
 # Thanks to fehlix for help, ideas and, testing!
 #==============================================================================
 
-      VERSION="1.07"
- VERSION_DATE="Wed Dec 23 01:19:37 PM MST 2020"
+      VERSION="2026.12.01"
+ VERSION_DATE="Fri, 25 Dec 2026 09:47:02 -0500"
 
 ME=${0##*/}
+
+# Log file: the one of chroot-rescue-scan/-select when started from there
+# (they export CHROOT_RESCUE_LOG), else our own, all in /var/log/chroot-rescue/.
+# Readable by all (644): only device names, mountpoints and commands,
+# nothing typed in the chroot.
+LOG_DIR=/var/log/chroot-rescue
+LOG_FILE=${CHROOT_RESCUE_LOG:-$LOG_DIR/$ME.log}
 
 TRY_CMDS="/bin/bash /bin/sh"
 TO_UMOUNT=
@@ -20,12 +27,15 @@ SET_WINDOW_TITLE=
 
 SUB_DIRS="sys proc dev run tmp"
 
-MY_ENV="HOME=/root"
+# NO_AT_BRIDGE=1: GTK apps started in the chroot would warn that they cannot
+# reach the accessibility bus of the desktop (/run/user/<uid>/at-spi/...),
+# which is not there in the chroot's own /run.
+MY_ENV="HOME=/root NO_AT_BRIDGE=1"
 
 WORK_DIR=/tmp/$ME
 
-# On host
-HOST_DIR="/tmp/$ME"
+# On host (not /tmp: fixed name in a world-writable directory)
+HOST_DIR="/run/$ME"
 LOCK_FILE="/run/lock/$ME"
 MY_RESOLV_DIR=$HOST_DIR/resolvconf
 MY_HOSTNAME_FILE=$HOST_DIR/hostname
@@ -61,6 +71,8 @@ Options:
   -h --help              Show this help
   -n --no-x              Don't allow Xwindows applications to launch
   -N --no-net            Don't try set up networking (it still may work)
+     --no-namespace      Don't use own mount and pid namespaces: mounts
+                         are visible on the whole system
      --pause             Pause before normal exit
   -p --pretend           Don't actually execute commands
   -P --prompt=<str>      Use this string as the prompt
@@ -87,6 +99,7 @@ eval_argument() {
               -help|h) usage                           ;;
               -no-x|n) DISPLAY=                        ;;
             -no-net|N) NO_NETWORK=true                 ;;
+        -no-namespace) export CHROOT_RESCUE_NO_NS=true ;;
                -pause) PAUSE_EXIT=true                 ;;
            -pretend|p) PRETEND=true                    ;;
             -prompt|P) NEW_PROMPT=$val                 ;;
@@ -126,7 +139,16 @@ main() {
 
     read_params "$@"
     run_me_as_root "$@"
+    enter_own_mount_ns "$@"
     HOME=/root
+
+    log_it ""
+    log_it "=== $ME $VERSION: $* ($(date))"
+    if [ -n "$CHROOT_RESCUE_NS" ]; then
+        log_it "    namespace: own private mount namespace (pid $CHROOT_RESCUE_NS)"
+    else
+        log_it "    namespace: none (mounts visible on the host)"
+    fi
 
     shift $SHIFT
     [ $# -eq 0 ] && fatal $"Expected a directory or device name"
@@ -150,11 +172,25 @@ main() {
     fi
 
     trap clean_up EXIT
+    # Closing the terminal window: log the signal, then clean up once the
+    # chroot shell has ended (bash runs these traps after the running
+    # command), so we do not unmount under the feet of what runs in there
+    trap 'log_it "=== got SIGHUP"; exit 129' HUP
+    trap 'log_it "=== got SIGINT"; exit 130' INT
+    trap 'log_it "=== got SIGTERM"; exit 143' TERM
 
-    # If given a block device instead of a directory, try to mount it
-    if test -b "$dir"; then
-        try_mount "$dir" "$MY_MNT_PNT"
-        dir=$MY_MNT_PNT
+    # A btrfs top level (subvolid=5), e.g. mounted by a file manager: the
+    # system itself is in a subvolume such as @ (MX "@btrfs" installs).
+    # Same detection as chroot-rescue-scan.
+    if test -d "$dir" && [ "$(stat -f -c %T "$dir" 2>/dev/null)" = btrfs ] \
+        && ! btrfs_is_linux_root "$dir"; then
+        local sub
+        if sub=$(btrfs_find_root_subdir "$dir"); then
+            qsay $"%s is a btrfs top level, the system is in %s" "$(pq "$dir")" "$(pq "$dir/$sub")"
+            log_it "    btrfs top level: using $dir/$sub"
+            dir=$dir/$sub
+            CHROOT_DIR=$dir
+        fi
     fi
 
     # We need this in add_resolvconf() as well as the main event
@@ -162,6 +198,17 @@ main() {
     ls "$dir"/lib64/ld-linux-x86-64.so* &>/dev/null && SET_ARCH=linux64
 
     test -d "$dir" || fatal $"%s is not a directory" "$(wq $dir)"
+
+    # btrfs: only the subvolume the system boots from, never a snapshot
+    local why
+    why=$(btrfs_boot_check "$dir")
+    case $? in
+        1) log_it "    btrfs: $dir is ${why%%|*}, boots from ${why#*|}: stop"
+           fatal $"Not entering %s:\n  it is btrfs subvolume %s, but this system boots from %s." \
+               "$(pq "$dir")" "$(pq "${why%%|*}")" "$(pq "${why#*|}")" ;;
+        2) fatal $"%s is on btrfs: need the %s command (package btrfs-progs) to check it is the subvolume that boots" \
+               "$(pq "$dir")" "$(pq btrfs)" ;;
+    esac
 
     #--- Figure out which cmd to use -----------------------------------------
     # We will search the PATH if needed if a command is given on cmdline
@@ -222,11 +269,14 @@ main() {
             test -d "$targ"       || continue
 
             case $s in
-                run) cmd mount -t tmpfs -o size=100m,nodev,mode=755 tmpfs "$targ" ;;
+                # /run/lock exists on every booted system (mode 1777, like
+                # /tmp); programs such as mx-snapshot or lvm expect it
+                run) cmd mount -t tmpfs -o size=100m,nodev,mode=755 tmpfs "$targ" \
+                         && cmd mkdir -m 1777 "$targ/lock" ;;
                 #run) cmd mount --rbind /$s "$targ"                                ;;
                 tmp) cmd mount -t tmpfs -o size=20%,nodev,mode=1777 tmpfs "$targ" ;;
             sys|dev) cmd mount --rbind --make-rslave /$s "$targ"                  ;;
-                  *) cmd mount --rbind /$s "$targ"                                ;;
+                  *) cmd mount --rbind --make-rslave /$s "$targ"                  ;;
             esac
             is_mountpoint "$targ" && TO_UMOUNT="$targ\n$TO_UMOUNT"
         done
@@ -236,13 +286,16 @@ main() {
         if test -d $udev_dir; then
             targ="$dir$udev_dir"
             mkdir -p "$targ"
-            cmd mount --rbind $udev_dir "$targ"
+            cmd mount --rbind --make-rslave "$udev_dir" "$targ"
         fi
 
         [ -z "$NO_NETWORK" ] && add_resolvconf "$dir"
 
         # we are the first ones in so set the count to one
         set_count_file "$CNT_FILE"
+
+        # btrfs: the system's other subvolumes (/var, /home ...) from its fstab
+        mount_fstab_subvols "$dir"
 
         # mount /boot if it is in /etc/fstab (with UUID)
         mount_fstab_dirs "$dir" /boot /boot/efi
@@ -279,6 +332,7 @@ main() {
     set_window_title "$WINDOW_TITLE"
 
     # "chroot" is the name of a command
+    qsay $"%s version: %s" "$ME" "$(pq $VERSION)"
     qsay $"Chrooting to %s with command %s" "$(pq $dir)" "$(pq $cmd $*)"
 
     # "chroot" is the name of a command
@@ -286,9 +340,27 @@ main() {
 
     # Time how long we are in the chroot to distinguish Between chroot failing and the
     # last command run in the chroot failing.
+    # Run the shell in its own process space (pid namespace) with its own
+    # /proc: when the shell ends, the kernel ends everything started in it
+    # (also daemons and "sleep 1000 &"), so nothing keeps the mounts busy.
+    local -a pid_ns=()
+    if [ -z "$CHROOT_RESCUE_NO_NS" ] && unshare --fork --pid --kill-child true &>/dev/null; then
+        pid_ns=(unshare --fork --pid --kill-child)
+        test -d "$dir/proc" && pid_ns+=("--mount-proc=$dir/proc")
+    fi
+    if [ ${#pid_ns[@]} -gt 0 ]; then
+        log_it "    pid namespace: yes (all processes end with the shell)"
+    else
+        log_it "    pid namespace: no"
+    fi
+
     local t1=$(get_time)
-    cmd env $MY_ENV $SET_ARCH chroot "$dir" "$cmd" $rc_args "$@"
+    cmd env $MY_ENV "${pid_ns[@]}" $SET_ARCH chroot "$dir" "$cmd" $rc_args "$@"
     local ret=$?
+    # The shell in the pid namespace took over the terminal (job control)
+    # but cannot give it back when it ends: our process group is outside
+    # its namespace.  Without this the menu can no longer read the keys.
+    [ ${#pid_ns[@]} -gt 0 ] && take_back_terminal
     local delta_t=$(( $(get_time) - t1))
 
     # "chroot" is the name of a command
@@ -318,6 +390,15 @@ create_bashrc() {
     fi
     cat <<Bashrc > "$file"
 test -r ~/.bashrc && source ~/.bashrc
+
+# systemd 257+ (Fedora, Arch ...) prints "OSC 3008" escapes at every prompt
+# (/etc/profile.d/80-systemd-osc-context.sh); terminals that do not know
+# them show them as text.  Remove its two hooks, only in this shell.
+if declare -F __systemd_osc_context_precmdline >/dev/null; then
+    PROMPT_COMMAND=("\${PROMPT_COMMAND[@]/__systemd_osc_context_precmdline/}")
+    PS0=\${PS0//'\$(__systemd_osc_context_ps0)'/}
+fi
+
 alias ls="ls --color=auto -F"
 alias ll="ls --color=auto -lhF"
 alias la="ls --color=auto -FA"
@@ -332,7 +413,7 @@ PS1="$ps1"
 Bashrc
 
     # If there is only one kernel then we may was well specify it
-    local kernel=$(ls $dir/lib/modules/)
+    local kernel=$(ls "$dir"/lib/modules/ 2>/dev/null)
     [ "$(echo "$kernel" | wc -l)" = 1 ] || return 0
     cat<<Mod_Probe >> "$file"
 alias modprobe="modprobe -S $kernel"
@@ -358,21 +439,15 @@ try_mount() {
 }
 
 #------------------------------------------------------------------------------
-# We won't get fooled again!  (by symlinks)
-#------------------------------------------------------------------------------
-is_mountpoint() {
-    local file=$1
-    cut -d" " -f2 /proc/mounts | grep -q "^$(readlink -f $file 2>/dev/null)$"
-    return $?
-}
-
-#------------------------------------------------------------------------------
 # If the cnt_file exits then we are not the first ones in so increment the
 # count and skip mounting things.  We start a lock here but if we are the
 # first ones in the we end the lock after we create the cnt_file
 #------------------------------------------------------------------------------
 start_lock() {
     local lock_file=$1  cnt_file=$2
+    # In our own mount namespace every session has its own mounts: no
+    # sharing between windows, no lock or count needed
+    [ -n "$CHROOT_RESCUE_NS" ] && return 0
 
     which flock &>/dev/null || return
 
@@ -399,6 +474,7 @@ start_lock() {
 # Set the count file to 1.
 #------------------------------------------------------------------------------
 set_count_file() {
+    [ -n "$CHROOT_RESCUE_NS" ] && return 0
     local cnt_file=$1
 
     test -d "$(dirname "$cnt_file")" && echo 1 > "$cnt_file"
@@ -413,6 +489,7 @@ set_count_file() {
 # Decrement count in $file. Only the last one out shuts things down
 #------------------------------------------------------------------------------
 stop_lock() {
+    [ -n "$CHROOT_RESCUE_NS" ] && return 0
 
     local lock_file=$1  cnt_file=$2
 
@@ -509,7 +586,15 @@ add_resolvconf() {
     # If it is a real file then bind mount to it and we're done
     if test -f "$full"; then
         cmd mount --bind "$host_resolv" "$full"
-        TO_UMOUNT="$chroot_resolv\n$TO_UMOUNT"
+        TO_UMOUNT="$full\n$TO_UMOUNT"
+        return 0
+    fi
+
+    # No resolv.conf at all in the system (e.g. Fedora before its first
+    # boot): do as arch-chroot, leave it.  Binding a folder over the whole
+    # /etc (the /*/* case below) hid all of the system's /etc
+    if [ "$dest" = "$resolv_conf" ]; then
+        vsay $"no %s in the system, name lookup in the chroot may not work" "$resolv_name"
         return 0
     fi
 
@@ -517,10 +602,15 @@ add_resolvconf() {
         # for /run and /tmp just create the directory and copy file
         /run/*|/tmp/*)
             cmd mkdir -p "$full_dir"
-            cmd cp $host_resolv "$full_dir/"$dest_name"" ;;
+            cmd cp "$host_resolv" "$full_dir/$dest_name" ;;
 
         # For others, try to bind mount the directory
         /*/*)
+            # Never cover a folder of the system that has other files
+            if [ -n "$(ls -A "$full_dir" 2>/dev/null)" ]; then
+                vsay $"leave %s alone (folder %s has other files)" "$resolv_name" "$(pq "${full_dir#$dir}")"
+                return 0
+            fi
             local bind_dir=$MY_RESOLV_DIR
             cmd mkdir -p "$bind_dir"
             TO_RMDIR="$bind_dir\n$TO_RMDIR"
@@ -529,7 +619,7 @@ add_resolvconf() {
             TO_RM="$bind_dir/$dest_name\n$TO_RM"
 
             cmd mkdir -p "$full_dir"
-            cmd mount --bind $bind_dir $full_dir
+            cmd mount --bind "$bind_dir" "$full_dir"
             TO_UMOUNT="$full_dir\n$TO_UMOUNT" ;;
 
         *)
@@ -544,11 +634,21 @@ add_resolvconf() {
 # Unmount the things we mounted and remove the directories we created
 #------------------------------------------------------------------------------
 clean_up()  {
+    local ret=$?
+    # The terminal may be gone (window closed): no further signals, never
+    # read from it, never get stopped by it (SIGTTOU/SIGTTIN)
+    trap '' HUP INT TERM TTOU TTIN
+    exec </dev/null
+    log_it "=== clean up starts ($(cleanup_reason $ret) - exit status $ret)"
 
     # Only clean up if we are the last ones out
-    stop_lock "$LOCK_FILE" "$CNT_FILE" || return
+    if ! stop_lock "$LOCK_FILE" "$CNT_FILE"; then
+        log_it "=== another session still uses $CHROOT_DIR, no clean up"
+        return
+    fi
+    log_it "=== clean up $CHROOT_DIR"
 
-    cmd rm "$LOCK_FILE"
+    cmd rm -f "$LOCK_FILE"
 
     # Try to kill all processes created in the chroot
     local procs=$(dir_procs "$CHROOT_DIR")
@@ -557,19 +657,24 @@ clean_up()  {
             echo $"Killing these processes"
             ps u $procs
         fi
+        log_it "   processes in the chroot: $(ps -o pid=,args= -p "${procs// /,}" | tr -s ' ' | paste -sd ';')"
         cmd kill $procs
+        # Give them up to 5 seconds to end, else kill -9 and wait a moment
         local i
-        for i in $(seq 1 5); do
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            sleep 0.5
             procs=$(dir_procs "$CHROOT_DIR")
             [ -z "$procs" ] && break
         done
-        procs=$(dir_procs "$CHROOT_DIR")
-        [ -n "$procs" ] && cmd kill -9 $procs
+        if [ -n "$procs" ]; then
+            cmd kill -9 $procs
+            sleep 1
+        fi
     fi
 
     # Unmount everything under the chroot
     if umount --help | grep -q -- --recursive; then
-        umount_all $CHROOT_DIR
+        umount_all "$CHROOT_DIR"
 
     # Or do it the old manual way
     else
@@ -591,53 +696,111 @@ Umount
 $(echo -e "$TO_RM")
 Rm_File
 
-    # Finally remove any directories we created
+    # Finally remove any directories we created (quietly: /run/chroot-rescue
+    # may already be gone when two sessions ran at the same time)
     while read targ; do
         [ -z "$targ" ] && continue
-        cmd rmdir "$targ"
+        test -d "$targ" || continue
+        cmd rmdir "$targ" 2>/dev/null
     done<<Rmdir
 $(echo -e "$TO_RMDIR")
 Rmdir
 
     clear_window_title
+    log_it "=== clean up done"
 }
 
 #------------------------------------------------------------------------------
 # List all processes using files in directories *under* the given directory
 #------------------------------------------------------------------------------
 dir_procs() {
-    local dir=$1
+    local dir=${1%/}  p  root
     test -d "$dir" || return
-    echo $(lsof "$dir" 2>/dev/null | grep "$dir/[^/]\+/" | awk '{print $2}' | sort -u | grep "^[0-9]")
+    {
+        lsof "$dir" 2>/dev/null | grep "$dir/[^/]\+/" | awk '{print $2}'
+        # Every process whose root is the chroot (or below), also when it
+        # has no open file lsof shows under the directory
+        for p in /proc/[0-9]*; do
+            root=$(readlink "$p/root" 2>/dev/null) || continue
+            case $root in
+                "$dir"|"$dir"/*) echo "${p#/proc/}" ;;
+            esac
+        done
+    } | grep "^[0-9]\+$" | grep -vx "$$" | sort -un | own_ns_only | paste -sd " "
+}
+
+#------------------------------------------------------------------------------
+# Filter pids (one per line): in our own mount namespace keep only the
+# processes of THIS session.  Another window visiting the same directory has
+# its own namespace: its processes have the same root path but must not be
+# touched.  (With the pid namespace the kernel has already ended ours.)
+#------------------------------------------------------------------------------
+own_ns_only() {
+    if [ -z "$CHROOT_RESCUE_NS" ]; then
+        cat
+        return
+    fi
+    local my_ns  pid
+    my_ns=$(readlink /proc/$$/ns/mnt)
+    while read -r pid; do
+        [ "$(readlink /proc/$pid/ns/mnt 2>/dev/null)" = "$my_ns" ] && echo "$pid"
+    done
 }
 
 #------------------------------------------------------------------------------
 # Unomount everything *under* a given directory (note the dot)
 #------------------------------------------------------------------------------
 umount_all() {
-    local top=$1  dir  failed cnt=0
-    while read dir; do
-        test -d "$dir" || test -f "$dir" || continue
+    local top=${1%/}  dir  failed  failed_list  cnt=0
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        # Only what is below the top directory
+        case $dir in
+            "$top"/*) ;;
+                   *) continue ;;
+        esac
 
         # Umount /sys and /dev all in one go
         case $dir in
-            $top/sys/[a-z]*) continue ;;
-            $top/dev/[a-z]*) continue ;;
+            "$top"/sys/[a-z]*) continue ;;
+            "$top"/dev/[a-z]*) continue ;;
         esac
         is_mountpoint "$dir" || continue
-        cmd umount --recursive "$dir"
-        is_mountpoint "$dir" || continue
+        umount_retry "$dir" && continue
         failed="$failed $dir"
+        failed_list="$failed_list$dir
+"
         cnt=$((cnt + 1))
     done<<Umount_All
-$(mount | awk '{print $3}' | grep $top/. | tac)
+$(findmnt -ln -o TARGET | tac)
 Umount_All
 
-    case $cnt in
-        0) return 0 ;;
-        1) fatal $"One directory is still mounted %s" "$failed" ;;
-        *) fatal $"These directories are still mounted %s" "$failed" ;;
-    esac
+    [ $cnt -eq 0 ] && return 0
+
+    # Still busy (a process we could not find or stop): unmount lazily, so
+    # nothing is left reachable under the top directory.  Never stop here:
+    # the rest of the clean up must still run.
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        is_mountpoint "$dir" && cmd umount --lazy "$dir"
+    done<<Umount_Lazy
+$failed_list
+Umount_Lazy
+    warn $"Still busy, unmounted lazily:%s" "$failed"
+    return 1
+}
+
+#------------------------------------------------------------------------------
+# umount --recursive, and try again for a few seconds while it is busy
+#------------------------------------------------------------------------------
+umount_retry() {
+    local dir=$1  try
+    for try in 1 2 3 4 5; do
+        cmd umount --recursive "$dir"
+        is_mountpoint "$dir" || return 0
+        sleep 1
+    done
+    return 1
 }
 
 #------------------------------------------------------------------------------
@@ -645,8 +808,24 @@ Umount_All
 #------------------------------------------------------------------------------
 cmd() {
     [ "$VERBOSE$PRETEND" ] && echo "$*"
+    log_it " > $*"
     [ "$PRETEND" ] && return 0
     "$@"
+    local ret=$?
+    [ $ret -ne 0 ] && log_it "   exit code $ret"
+    return $ret
+}
+
+#------------------------------------------------------------------------------
+# Append a line to the log file (never fails, never prints)
+#------------------------------------------------------------------------------
+log_it() {
+    # New log: folder 755, file 644 (readable by all, also with umask 077)
+    if ! test -e "$LOG_FILE"; then
+        mkdir -p -m 755 "${LOG_FILE%/*}" 2>/dev/null
+        : >> "$LOG_FILE" 2>/dev/null && chmod 644 "$LOG_FILE" 2>/dev/null
+    fi
+    printf "%s\n" "$*" | sed 's/\x1B\[[0-9;]*[A-Za-z]//g' >> "$LOG_FILE" 2>/dev/null
 }
 
 #------------------------------------------------------------------------------
@@ -667,9 +846,11 @@ vcmd() {
 # This is intended to be more robust. (sorry Jerry and Gaer Boy!)
 #------------------------------------------------------------------------------
 is_mountpoint() {
-    local file=$1
-    cut -d" " -f2 /proc/mounts | grep -q "^$(readlink -f $file 2>/dev/null)$"
-    return $?
+    local file
+    file=$(readlink -f -- "$1" 2>/dev/null) || return 1
+    # findmnt -l prints the paths as they are (/proc/mounts has \040 for a
+    # space, so mountpoints like "/media/user/My Disk" were never found)
+    findmnt -ln -o TARGET | grep -qxF -- "$file"
 }
 
 #------------------------------------------------------------------------------
@@ -699,6 +880,7 @@ say() {
 #------------------------------------------------------------------------------
 fatal() {
     local fmt=$1 ; shift
+    log_it "Error: $(printf "$fmt" "$@")"
     printf "$ME$err_co Error:$warn_co $fmt$nc_co\n" "$@" >&2
     pause_exit
     exit 3
@@ -716,8 +898,10 @@ show_version() {
 # display warning
 #------------------------------------------------------------------------------
 warn()  {
-    [ "$QUIET" ] && return
     local fmt=$1 ; shift
+    # Always into the log, also with --quiet (as used by chroot-rescue-scan)
+    log_it "warning: $(printf "$fmt" "$@")"
+    [ "$QUIET" ] && return
     printf "$ME$warn_co warning:$m_co $fmt$nc_co\n" "$@" >&2
 }
 
@@ -816,6 +1000,186 @@ need_root() {
 }
 
 #------------------------------------------------------------------------------
+# Run the rest of this program in its own private mount namespace.  All our
+# mounts (partitions, /dev, /proc ...) are then visible only to us and to what
+# we start (chroot-rescue, the shell in the chroot): file managers do not show
+# them, /tmp cleaners cannot reach them, nothing propagates to the host's
+# mounts, and the kernel drops them all when the last of these processes ends,
+# even after kill -9.  Set CHROOT_RESCUE_NO_NS=1 for the old behavior.
+#------------------------------------------------------------------------------
+enter_own_mount_ns() {
+    [ -n "$CHROOT_RESCUE_NS" ]    && return 0   # already inside
+    [ -n "$CHROOT_RESCUE_NO_NS" ] && return 0
+    command -v unshare &>/dev/null                           || return 0
+    unshare --mount --propagation private true &>/dev/null || return 0
+    export CHROOT_RESCUE_NS=$$
+    exec unshare --mount --propagation private -- "$0" "$@"
+}
+
+#------------------------------------------------------------------------------
+# Make our process group the terminal's foreground group again (tcsetpgrp).
+# perl-base is always installed (Essential).
+#------------------------------------------------------------------------------
+# Why the clean up runs, for the log: the exit status of the script is
+# 128 + signal number when a trap ended it
+#------------------------------------------------------------------------------
+cleanup_reason() {
+    case $1 in
+          0) echo "after normal end" ;;
+        129) echo "triggered by window closed, SIGHUP" ;;
+        130) echo "triggered by Ctrl+C, SIGINT" ;;
+        143) echo "triggered by kill, SIGTERM" ;;
+          *) echo "after an error" ;;
+    esac
+}
+
+#------------------------------------------------------------------------------
+take_back_terminal() {
+    test -t 0 || return 0
+    perl -MPOSIX -e '$SIG{TTOU}="IGNORE"; tcsetpgrp(0, getpgrp())' 2>/dev/null
+}
+
+#------------------------------------------------------------------------------
+# btrfs: is <dir> the root of a Linux system (real etc/ and usr/, a distro
+# file), and which subdirectory of a top level holds one.  Same as
+# _btrfs_is_linux_root / _btrfs_find_root_subdir in chroot-rescue-scan.
+#------------------------------------------------------------------------------
+btrfs_default_subdir() {
+    local top=$1  out
+    [ "$(findmnt -n -o FSROOT --mountpoint "$top" 2>/dev/null)" = / ] || return 1
+    out=$(btrfs subvolume get-default "$top" 2>/dev/null) || return 1
+    case $out in
+        *" path "*) echo "${out##* path }" ;;
+                 *) return 1 ;;
+    esac
+}
+
+btrfs_is_linux_root() {
+    local dir="$1"
+    [ -d "$dir/etc" ] && [ ! -L "$dir/etc" ] && \
+    [ -d "$dir/usr" ] && [ ! -L "$dir/usr" ] && \
+    { [ -f "$dir/etc/os-release" ] || [ -f "$dir/etc/fstab" ] || [ -f "$dir/etc/passwd" ]; }
+}
+
+#------------------------------------------------------------------------------
+# btrfs: is <dir> the subvolume this system boots from?  That is what its
+# own /etc/fstab mounts as "/": subvol=X or subvolid=N must be <dir>'s
+# subvolume; without them (openSUSE) the btrfs default subvolume.  Anything
+# else is a snapshot or a copy (snapper, Timeshift ...): changes there do
+# not reach the system that boots, or upset a later rollback.
+# Return 0 = yes (or not btrfs), 1 = no, 2 = cannot tell (no btrfs-progs).
+# For 1 and 2 it prints "<what dir is>|<what boots>".
+#------------------------------------------------------------------------------
+btrfs_boot_check() {
+    local dir=$1  show path id def boot opts want
+    [ "$(stat -f -c %T "$dir" 2>/dev/null)" = btrfs ] || return 0
+    command -v btrfs &>/dev/null || { echo "?|?"; return 2; }
+
+    if ! show=$(btrfs subvolume show "$dir" 2>/dev/null); then
+        echo "a folder, not a subvolume|?"
+        return 1
+    fi
+    path=$(echo "$show" | head -n1)
+    path=${path#/}
+    id=$(echo "$show" | awk '$1 == "Subvolume" && $2 == "ID:" {print $3; exit}')
+    [ -n "$id" ] || id=5        # the top level shows no "Subvolume ID:"
+    def=$(btrfs subvolume get-default "$dir" 2>/dev/null)
+    case $def in
+        *" path "*) boot=${def##* path } ;;
+                 *) boot="(top level)" ;;
+    esac
+    def=$(echo "$def" | awk '{print $2}')
+
+    opts=$(sed 's/#.*//' "$dir/etc/fstab" 2>/dev/null | awk '$2 == "/" {print $4; exit}')
+    case ",$opts," in
+        *,subvolid=*)
+            want=${opts#*subvolid=}; want=${want%%,*}
+            [ "$want" = "$id" ] && return 0
+            boot="subvolid=$want" ;;
+        *,subvol=*)
+            want=",$opts,"; want=${want#*,subvol=}; want=${want%%,*}
+            want=${want#/}; want=${want%/}
+            [ "$want" = "$path" ] && return 0
+            boot=${want:-(top level)} ;;
+        *)
+            [ "$id" = "$def" ] && return 0 ;;
+    esac
+    echo "${path:-(top level)}|$boot"
+    return 1
+}
+
+#------------------------------------------------------------------------------
+# btrfs: mount the other subvolumes of the same filesystem that the system's
+# /etc/fstab lists (openSUSE /var /root /usr/local ..., CachyOS /var/log
+# /var/cache ..., Fedora /home), else programs write into the empty folders
+# of the root subvolume.  Only btrfs entries of this filesystem (UUID= or
+# LABEL=), not noauto; whatever is missing or fails is skipped and logged.
+# No "mount -a": that would also try network shares, tmpfs, other disks.
+#------------------------------------------------------------------------------
+mount_fstab_subvols() {
+    local dir=$1  fstab=$1/etc/fstab  dev uuid label spec mp type opts rest
+    test -r "$fstab" || return 0
+    [ "$(stat -f -c %T "$dir" 2>/dev/null)" = btrfs ] || return 0
+    dev=$(findmnt -n -o SOURCE -T "$dir" 2>/dev/null | head -n1)
+    dev=${dev%%[*}
+    test -b "$dev" || return 0
+    uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null)
+    label=$(blkid -s LABEL -o value "$dev" 2>/dev/null)
+    [ -n "$uuid" ] || return 0
+
+    local real_dir=$(readlink -f "$dir")
+    while read -r spec mp type opts rest; do
+        [ "$type" = btrfs ] && [ "$mp" != / ] || continue
+        spec=${spec//\"/}
+        case $spec in
+            UUID=$uuid) ;;
+            LABEL=?*) [ "${spec#LABEL=}" = "$label" ] || continue ;;
+            *) continue ;;
+        esac
+        case ",$opts," in *,noauto,*) continue ;; esac
+        local o=""  sv
+        case ",$opts," in
+            *,subvolid=*) sv=${opts#*subvolid=}; o="subvolid=${sv%%,*}" ;;
+            *,subvol=*)   sv=",$opts,"; sv=${sv#*,subvol=}; o="subvol=${sv%%,*}" ;;
+            *) continue ;;
+        esac
+        local targ=$dir$mp
+        if [ -L "$targ" ] || ! test -d "$targ"; then
+            log_it "    fstab $mp ($o): no folder there, skipped"
+            continue
+        fi
+        # never follow a symlink out of the system
+        case $(readlink -f "$targ") in
+            "$real_dir"/*) ;;
+            *) log_it "    fstab $mp: outside the system, skipped"; continue ;;
+        esac
+        mountpoint -q -- "$targ" && continue
+        if cmd mount -t btrfs -o "$o" "$dev" "$targ" 2>/dev/null; then
+            TO_UMOUNT="$targ\n$TO_UMOUNT"
+        else
+            log_it "    fstab $mp ($o): mount failed, skipped"
+        fi
+    done < <(sed 's/#.*//' "$fstab" | awk 'NF >= 4' | LC_ALL=C sort -k2,2)
+}
+
+btrfs_find_root_subdir() {
+    local top="$1"  candidate
+    # The default subvolume first (openSUSE snapshots), then known names
+    candidate=$(btrfs_default_subdir "$top") \
+        && btrfs_is_linux_root "$top/$candidate" && {
+            echo "$candidate"
+            return 0
+        }
+    for candidate in "@" "@root" "@rootfs" "root" "rootfs" "ROOT"; do
+        btrfs_is_linux_root "$top/$candidate" && {
+            echo "$candidate"
+            return 0
+        }
+    done
+    return 1
+}
+
+#------------------------------------------------------------------------------
 # run ME as root (thanks fehlix!)
 #------------------------------------------------------------------------------
 run_me_as_root() {
@@ -852,11 +1216,11 @@ wq()  { echo "$m_co$*$warn_co"    ;}
 set_colors() {
    local e=$(printf "\e")
 
-         black="$e[0;30m" ;    blue="$e[0;34m" ;    green="$e[0;32m" ;    cyan="$e[0;36m" ;
-           red="$e[0;31m" ;  purple="$e[0;35m" ;    brown="$e[0;33m" ; lt_gray="$e[0;37m" ;
-       dk_gray="$e[1;30m" ; lt_blue="$e[1;34m" ; lt_green="$e[1;32m" ; lt_cyan="$e[1;36m" ;
-        lt_red="$e[1;31m" ; magenta="$e[1;35m" ;   yellow="$e[1;33m" ;   white="$e[1;37m" ;
-         nc_co="$e[0m"    ;   brown="$e[0;33m" ;
+         black="${e}[0;30m" ;    blue="${e}[0;34m" ;    green="${e}[0;32m" ;    cyan="${e}[0;36m" ;
+           red="${e}[0;31m" ;  purple="${e}[0;35m" ;    brown="${e}[0;33m" ; lt_gray="${e}[0;37m" ;
+       dk_gray="${e}[1;30m" ; lt_blue="${e}[1;34m" ; lt_green="${e}[1;32m" ; lt_cyan="${e}[1;36m" ;
+        lt_red="${e}[1;31m" ; magenta="${e}[1;35m" ;   yellow="${e}[1;33m" ;   white="${e}[1;37m" ;
+         nc_co="${e}[0m" ;
 
            m_co=$cyan
           hi_co=$white
