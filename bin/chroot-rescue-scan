@@ -7,15 +7,11 @@
 # Thanks to fehlix for help, ideas, and testing!
 #==============================================================================
 
-#     VERSION="1.07"
-#VERSION_DATE="Wed Dec 23 01:19:04 PM MST 2020"
-#     VERSION="1.07-2302"
-#VERSION_DATE="Sat, 25 Feb 2023 12:45:10 -0500"
-
-     VERSION="1.07-260429"
- VERSION_DATE="Wed, 29 Apr 2026 06:48:45 -0400"
+     VERSION="2026.12.01"
+ VERSION_DATE="Fri, 25 Dec 2026 09:47:02 -0500"
 
           TOP_DIR="/media"
+  # used by cli-shell-utils: arrow-key menus (else numbered menus)
   GRAPHICAL_MENUS="true"
 
        ME=${0##*/}
@@ -27,8 +23,10 @@ LIB_DIR="/usr/lib/cli-shell-utils"
        LIB_DIR="/usr/local/lib/cli-shell-utils"
    fi
  SHELL_LIB="cli-shell-utils.bash"
-  LIB_PATH="$MY_LIB_DIR:$MY_LIB_DIR_2:$LIB_DIR"
+  #LIB_PATH="$MY_LIB_DIR:$MY_LIB_DIR_2:$LIB_DIR"
+  LIB_PATH="$MY_DIR:$MY_LIB_DIR:$MY_LIB_DIR_2:$LIB_DIR"
 CHROOT_CMD="chroot-rescue"
+  # used by cli-shell-utils (it would default to the same)
   WORK_DIR="/run/$ME"
 
 DEFAULT_DISTRO_NAME="Linux"
@@ -38,6 +36,10 @@ MAJOR_DEV_LIST="3,8,22,179,202,252,253,254,259"
 
 TO_RMDIR=
 TO_UMOUNT=
+
+# Scan mode: default mount root, replaced by mktemp -d in main()
+SCAN_TOP_TEMPLATE="/run/chroot-rescue-scan-XXXXXXXX"
+OWN_TOP_DIR=
 
 MAX_COLS=6
 
@@ -81,6 +83,8 @@ Options:
   -h  --help              Show this usage
   -m  --menu              Output menu information then exit
   -M  --max-cols=<x>      Can be 3,4,5, or 6
+      --no-namespace      Don't use own mount and pid namespaces: mounts
+                          are visible on the whole system
   -p  --pause             Pause before exiting if nothing is found
   -s  --separator=<x>     Character to separate columns of data
                           Default: $K_IFS
@@ -98,9 +102,9 @@ scan_usage() {
 
 cat<<Usage
 Usage: $ME [<options>]
-SCAN ALL PARTITIONS for Linux systems. Mount all that are found under
-the directory (${TOP_DIR%-*}-...). Then provide a menu to chroot
-into any Linux system found.
+SCAN ALL PARTITIONS for Linux systems.  Mount all that are found
+under a unique directory (${TOP_DIR%-*}-...).
+Then provide a menu to chroot into any Linux system found.
 
 Options:
   -C  --color=<xxx>       Set color scheme to off|low|low2|bw|dark|high
@@ -109,6 +113,8 @@ Options:
   -h  --help              Show this usage
   -m  --menu              Output menu information then exit
   -M  --max-cols=<x>      Can be 3,4,5, or 6
+      --no-namespace      Don't use own mount and pid namespaces: mounts
+                          are visible on the whole system
   -p  --pause             Pause before exiting if nothing is found
   -s  --separator=<x>     Character to separate columns of data
                           Default: $K_IFS
@@ -148,6 +154,7 @@ eval_argument() {
          -separator=*)  K_IFS=$val                       ;;
              -color=*)  COLOR_SCHEME=$val                ;;
            -verbose|V)  VERY_VERBOSE=true                ;;
+        -no-namespace)  export CHROOT_RESCUE_NO_NS=true  ;;
                     *)  fatal $"Unknown parameter %s" "-$arg"  ;;
     esac
 }
@@ -173,8 +180,11 @@ main() {
     unset DID_SCAN ONLY_32_BIT
 
     # Do this before reading command line args
-    #scan_mode && TOP_DIR=/mnt/$ME
-    scan_mode && TOP_DIR=$(mktemp -u -p /tmp ${ME}-XXXXXXXX)
+    # Scan mode default: a unique directory under /run, made with mktemp -d
+    # after the options are read (-d may replace it).  Not under /tmp: if
+    # partitions stay mounted there, /tmp cleaners would delete their files.
+    # /run is root-only, not touched by cleaners and empty after a reboot.
+    scan_mode && TOP_DIR=$SCAN_TOP_TEMPLATE
 
     set_colors
 
@@ -186,6 +196,27 @@ main() {
     run_me_as_root "$@"
 
     read_params "$@"
+
+    # Re-runs this program in its own mount namespace (reads the options
+    # again there); not with --no-namespace
+    enter_own_mount_ns "$@"
+
+    # Log to /var/log/chroot-rescue/chroot-rescue-scan.log (or -select.log);
+    # chroot-rescue appends its part (kills, unmounts) to the same file.
+    # Rotated by /etc/logrotate.d/chroot-rescue.
+    # Readable by all: folder 755, file 644 (also with umask 077)
+    mkdir -p -m 755 /var/log/chroot-rescue 2>/dev/null
+    : >> "/var/log/chroot-rescue/$ME.log" 2>/dev/null \
+        && chmod 644 "/var/log/chroot-rescue/$ME.log" 2>/dev/null
+    start_log "/var/log/chroot-rescue/$ME.log" "$orig_args"
+    export CHROOT_RESCUE_LOG=$LOG_FILE
+    # Two windows write into the same log: say who and which run this is
+    echo "    run by user: ${SUDO_USER:-$(id -un)} (pid $$)" >> "$LOG_FILE" 2>/dev/null
+    if [ -n "$CHROOT_RESCUE_NS" ]; then
+        echo "     namespace: own private mount namespace" >> "$LOG_FILE" 2>/dev/null
+    else
+        echo "     namespace: none (mounts visible on the host)" >> "$LOG_FILE" 2>/dev/null
+    fi
 
     set_colors $COLOR_SCHEME
 
@@ -208,7 +239,27 @@ main() {
 
     trap on_exit EXIT
 
-    if scan_mode && ! test -d "$TOP_DIR"; then
+    # Closing the terminal window sends SIGHUP.  With a trap set, bash runs it
+    # only after the running chroot-rescue has finished its own clean up
+    # (killing the processes in the chroot, unmounting sys, proc, dev ...).
+    # Without it, on_exit ran at the same time and the partitions stayed
+    # mounted because they were still busy.
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if scan_mode && [ "$TOP_DIR" = "$SCAN_TOP_TEMPLATE" ]; then
+        TOP_DIR=$(mktemp -d -p /run "$ME-XXXXXXXX") \
+            || ui_fatal $"Could not create a directory under %s" "/run"
+        TO_RMDIR="$TOP_DIR\n$TO_RMDIR"
+        OWN_TOP_DIR=$TOP_DIR
+        echo "     mount root: $TOP_DIR (pid $$)" >> "$LOG_FILE" 2>/dev/null
+        # Mark the folder as ours (a later run removes it only when this
+        # program is gone), then remove empty folders of runs that were
+        # killed (kill -9 or power cut leaves no chance to clean up)
+        echo $$ > "$TOP_DIR/.pid"
+        remove_stale_top_dirs
+    elif scan_mode && ! test -d "$TOP_DIR"; then
         cmd mkdir -p "$TOP_DIR"
         TO_RMDIR="$TOP_DIR\n$TO_RMDIR"
     fi
@@ -218,6 +269,13 @@ main() {
 
     if [ -z "$MENU_MODE" ]; then
         shout_title $"Starting %s" "$ME"
+        # Users post the screen text, not the log: show the versions here
+        msg $"%s version: %s" "$ME" "$(pq "$VERSION")"
+        msg $"%s version: %s" "$LIB_NAME" "$(pq "$LIB_VERSION")"
+        # chroot-rescue is a separate file: show which one will run
+        local cr_version
+        cr_version=$($CHROOT_CMD --version 2>/dev/null | sed 's/\x1B\[[0-9;]*m//g' | sed -n 's/.* version \([^ ]*\).*/\1/p' | head -n1)
+        msg $"%s version: %s" "$CHROOT_CMD" "$(pq "${cr_version:-?}")"
         set_window_title "$ME"
     fi
 
@@ -291,7 +349,9 @@ main() {
             rescan) scan_devices ; continue ;;
               quit) break ;;
         esac
-        local distro=$(distro_name "$dir" | tr -s "[:space:]" "_")
+        # No "_" at the end (was the newline of distro_name)
+        local distro=$(distro_name "$dir")
+        distro=$(echo -n "$distro" | tr -s "[:space:]" "_")
 
         test -d "$dir" || fatal $"Strange, %s is not a directory" "$dir"
 
@@ -299,6 +359,8 @@ main() {
         msg $"Visiting distro %s" "$(pq "$distro")"
         msg $"Directory: %s" "$(pq "$dir")"
         msg $"Device:    %s" "$(pq $(fs_dev "$dir"))"
+        local subvol=$(_btrfs_subvol_note "$dir")
+        [ -n "$subvol" ] && msg $"Subvolume: %s" "$(pq "$subvol")"
         warn_luks_mapper_mismatch "$dir"
         msg $"Use the %s command or %s to return to main menu"  "$(cq exit)" "$(cq "<ctrl>-d")"
         local prompt="(\[$cyan\]$distro\[$nc_co\]) \[$green\]\d \t \[$magenta\]\w\[$nc_co\]"
@@ -344,7 +406,9 @@ main_data() {
 
     while read dir; do
         [ -z "$dir" ]        && continue
-        is_mountpoint "$dir" || continue
+        # Not is_mountpoint() from the lib: it compares with /proc/mounts,
+        # where a space is \040, so "/media/user/My Disk" was never listed
+        mountpoint -q -- "$dir" || continue
 
         # For btrfs mounted at top-level (subvolid=5), find the actual root
         # subvolume as a plain subdirectory.  _btrfs_is_linux_root is stricter
@@ -361,7 +425,6 @@ main_data() {
         fi
 
         is_linux "$dir"      || continue
-        #echo "$dir$K_IFS$(linux_entry "$dir")$K_IFS$(human_size "$dir")"
         local _arch=$(get_arch "$dir")
         local    _date=$(fs_date "$dir")
         local    _sdir=$(basename "${btrfs_mp:-$dir}")
@@ -388,23 +451,17 @@ main_data() {
 $(find "$top_dir" -mindepth 1 -maxdepth 2 -type d)
 Get_Dirs
 
-    DATA_3=$(echo -e "$DATA_3" | sort -r | sed "s/^[^:]\+://")
-    DATA_4=$(echo -e "$DATA_4" | sort -r | sed "s/^[^:]\+://")
-    DATA_5=$(echo -e "$DATA_5" | sort -r | sed "s/^[^:]\+://")
-    DATA_6=$(echo -e "$DATA_6" | sort -r | sed "s/^[^:]\+://")
+    DATA_3=$(echo -e "$DATA_3" | sort -r | sed "s/^[^:]*://")
+    DATA_4=$(echo -e "$DATA_4" | sort -r | sed "s/^[^:]*://")
+    DATA_5=$(echo -e "$DATA_5" | sort -r | sed "s/^[^:]*://")
+    DATA_6=$(echo -e "$DATA_6" | sort -r | sed "s/^[^:]*://")
 }
 
 #------------------------------------------------------------------------------
-#
-#------------------------------------------------------------------------------
-human_size() {
-    df -h "$1" 2>/dev/null | tail -n1 | awk '{print $2}'
-}
-
-#------------------------------------------------------------------------------
-# Eiher 32-bit or 64-bit based on finding the /lib64 directory
+# Either 32-bit or 64-bit based on finding the 64-bit loader in /lib64
 #------------------------------------------------------------------------------
 get_arch() {
+    local dir=$1
     if ls "$dir"/lib64/ld-linux-x86-64.so* &> /dev/null; then
         echo "64-bit"
     else
@@ -422,18 +479,6 @@ get_label() {
     local label=$(lsblk -no LABEL "$dev")
     echo "${label:-  -}"
 
-}
-
-#------------------------------------------------------------------------------
-#
-#------------------------------------------------------------------------------
-linux_entry() {
-    local dir=$1
-    local distro=$(distro_name "$dir")
-    local date=$(fs_date "$dir")
-    local dev=$(fs_dev "$dir")
-    local base=$(basename "$dir")
-    echo "$distro$K_IFS$date$K_IFS$base$K_IFS$dev"
 }
 
 #------------------------------------------------------------------------------
@@ -460,7 +505,7 @@ distro_name() {
     if [ -e "$etc/antix-version" -o -e "$etc/mx-version" ]; then
         fname_list="lsb-release initrd_release initrd-release"
     fi
-    for fname in $fname_list $etc/*-release; do
+    for fname in $fname_list "$etc"/*-release; do
         file="$etc/${fname##*/}"
         test -e "$file" || continue
 
@@ -500,8 +545,12 @@ get_value() {
 # Get the device given a mountpoint (or file therein)
 #------------------------------------------------------------------------------
 fs_dev() {
-    local dir=$1
-    local dev=$(df "$dir" | tail -n1 | awk '{print $1}')
+    local dir=$1  dev
+    # findmnt -T also finds the device of a btrfs subvolume folder (e.g.
+    # <top level>/@), where df only shows "-"; it adds "[/@]": cut that off
+    dev=$(findmnt -n -o SOURCE -T "$dir" 2>/dev/null | head -n1)
+    dev=${dev%%\[*}
+    [ -z "$dev" ] && dev=$(df "$dir" | tail -n1 | awk '{print $1}')
     echo ${dev##*/}
 }
 
@@ -512,7 +561,7 @@ fs_dev() {
 fs_date() {
     local dir=$1  f
     for f in "$dir"/* "$dir"/etc/*[-_]version ; do
-        stat -c %z $f 2>/dev/null
+        stat -c %z -- "$f" 2>/dev/null
         done | sort | head -n1 | cut -d" " -f1
 }
 
@@ -805,7 +854,7 @@ scan_devices() {
 
     msg $"Scanning partitions ..."
 
-    local NAME TYPE FSTYPE LABEL MOUNTPOINT
+    local NAME TYPE FSTYPE LABEL MOUNTPOINT  btrfs_subvol btrfs_rc
     while read line; do
         [ ${#line} -gt 0 -a -z "${line##NAME=*}" ] || continue
 
@@ -834,7 +883,6 @@ scan_devices() {
             # give us a directory with no /etc /bin /lib -- skip bind and mount
             # the device directly with the correct subvol= option instead.
             if [ "$FSTYPE" = "btrfs" ] && ! _btrfs_is_linux_root "$MOUNTPOINT"; then
-                local btrfs_subvol btrfs_rc
                 # First: find root as a visible subdir of the existing mount.
                 # btrfs subvolumes appear as plain dirs under the top-level,
                 # so this works without re-mounting -- essential for LUKS/dm
@@ -856,7 +904,6 @@ scan_devices() {
                 try_mount "$MOUNTPOINT" "$mntpnt" --bind || continue
             fi
         elif [ "$FSTYPE" = "btrfs" ]; then
-            local btrfs_subvol btrfs_rc
             btrfs_subvol=$(detect_btrfs_root_subvolume "$dev")
             btrfs_rc=$?
             if [ $btrfs_rc -eq 0 ] && [ -n "$btrfs_subvol" ]; then
@@ -880,26 +927,162 @@ Scan_Devices
 
 
 #------------------------------------------------------------------------------
+# Why the clean up runs, for the log: the exit status of the script is
+# 128 + signal number when a trap ended it
+#------------------------------------------------------------------------------
+cleanup_reason() {
+    case $1 in
+          0) echo "after normal end" ;;
+        129) echo "triggered by window closed, SIGHUP" ;;
+        130) echo "triggered by Ctrl+C, SIGINT" ;;
+        143) echo "triggered by kill, SIGTERM" ;;
+          *) echo "after an error" ;;
+    esac
+}
+
+#------------------------------------------------------------------------------
 # Unmount the things we mounted and remove the directories we created
 #------------------------------------------------------------------------------
 on_exit()  {
-    clear_window_title
+    local ret=$?
+    # Do not let a second signal (window closed) stop the clean up halfway,
+    # and never read from or get stopped by a terminal that is gone
+    trap '' HUP INT TERM TTOU TTIN
+    exec </dev/null
+    echo "=== $ME clean up starts ($(cleanup_reason $ret) - exit status $ret, pid $$)" >> "$LOG_FILE" 2>/dev/null
+    clear_window_title 2>/dev/null
+
+    # Normally chroot-rescue has stopped what ran in the chroot.  Not when
+    # it was killed itself (seen when the terminal window was closed): then
+    # stop those processes here, else the partition stays busy.
+    scan_mode && kill_chroot_procs "$TOP_DIR"
 
     local targ
     while read targ; do
         #echo "targ: $targ"
         [ -z "$targ" ] && continue
-        cmd umount --recursive "$targ"
+        umount_safely "$targ"
     done<<Umount
 $(echo -e "$TO_UMOUNT")
 Umount
 
+    # Anything still mounted directly under our own top directory (e.g. a
+    # btrfs detection mount when the window was closed during the scan).
+    # Only direct children: umount_safely takes what is below them, and
+    # rmdir must never touch directories on the mounted partitions.
+    if [ -n "$OWN_TOP_DIR" ]; then
+        while read targ; do
+            [ -z "$targ" ] && continue
+            umount_safely "$targ"
+            is_mountpoint "$targ" || cmd rmdir "$targ"
+        done<<Umount
+$(findmnt -rn -o TARGET | grep "^${OWN_TOP_DIR%/}/[^/]*$")
+Umount
+    fi
+
+    [ -n "$OWN_TOP_DIR" ] && rm -f "$OWN_TOP_DIR/.pid"
     while read targ; do
         [ -z "$targ" ] && continue
         cmd rmdir "$targ"
     done<<Rmdir
 $(echo -e "$TO_RMDIR")
 Rmdir
+    # chroot-rescue's own folder, if it was killed before removing it
+    # (fails quietly when not empty, i.e. still in use)
+    rmdir /run/chroot-rescue 2>/dev/null
+    echo "=== $ME done ($(date), pid $$)" >> "$LOG_FILE" 2>/dev/null
+}
+
+#------------------------------------------------------------------------------
+# Run the rest of this program in its own private mount namespace.  All our
+# mounts (partitions, /dev, /proc ...) are then visible only to us and to what
+# we start (chroot-rescue, the shell in the chroot): file managers do not show
+# them, /tmp cleaners cannot reach them, nothing propagates to the host's
+# mounts, and the kernel drops them all when the last of these processes ends,
+# even after kill -9.  Set CHROOT_RESCUE_NO_NS=1 for the old behavior.
+#------------------------------------------------------------------------------
+enter_own_mount_ns() {
+    [ -n "$CHROOT_RESCUE_NS" ]    && return 0   # already inside
+    [ -n "$CHROOT_RESCUE_NO_NS" ] && return 0
+    command -v unshare &>/dev/null                           || return 0
+    unshare --mount --propagation private true &>/dev/null || return 0
+    export CHROOT_RESCUE_NS=$$
+    exec unshare --mount --propagation private -- "$0" "$@"
+}
+
+#------------------------------------------------------------------------------
+# Remove the empty mount root folders of earlier runs that could not clean up
+# (killed).  Only folders with a .pid file whose program is no longer running:
+# rmdir on a folder that is a mount point in ANOTHER running session's mount
+# namespace would succeed and silently unmount it there - so never guess.
+# Only empty folders are removed (rmdir), nothing on a partition.
+#------------------------------------------------------------------------------
+remove_stale_top_dirs() {
+    local d  pid  sub
+    for d in ${SCAN_TOP_TEMPLATE%-*}-*; do
+        test -d "$d"              || continue
+        [ "$d" = "$OWN_TOP_DIR" ] && continue
+        test -f "$d/.pid"         || continue
+        pid=$(cat "$d/.pid" 2>/dev/null)
+        case $pid in
+            ""|*[!0-9]*) continue ;;
+        esac
+        # Still running?
+        if test -d /proc/$pid && grep -qa chroot-rescue /proc/$pid/cmdline 2>/dev/null; then
+            continue
+        fi
+        echo "remove folders of an earlier run (pid $pid, gone): $d" >> "$LOG_FILE" 2>/dev/null
+        for sub in "$d"/*; do
+            test -d "$sub" || continue
+            is_mountpoint "$sub" && continue
+            rmdir "$sub" 2>/dev/null
+        done
+        rm -f "$d/.pid"
+        rmdir "$d" 2>/dev/null
+    done
+}
+
+#------------------------------------------------------------------------------
+# Stop all processes whose root directory is below <top dir>, i.e. that
+# still run inside one of the chroots: SIGTERM, then after 5 s SIGKILL.
+#------------------------------------------------------------------------------
+kill_chroot_procs() {
+    local top=${1%/}  pids  p  root  try
+    [ -n "$top" ] || return 0
+    for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        pids=
+        for p in /proc/[0-9]*; do
+            root=$(readlink "$p/root" 2>/dev/null) || continue
+            case $root in
+                "$top"/*) pids="$pids ${p#/proc/}" ;;
+            esac
+        done
+        pids=${pids# }
+        [ -z "$pids" ] && return 0
+        case $try in
+            1)  echo "processes still in a chroot: $(ps -o pid=,args= -p "${pids// /,}" | tr -s ' ' | paste -sd ';')" >> "$LOG_FILE" 2>/dev/null
+                cmd kill $pids ;;
+           11)  cmd kill -9 $pids ;;
+        esac
+        sleep 0.5
+    done
+}
+
+#------------------------------------------------------------------------------
+# Unmount a directory and everything below it.  Try again for a few seconds
+# while it is busy.  If it stays busy (a process started in the chroot is
+# still running) unmount it lazily: it is detached at once, so none of its
+# files can be reached through this directory anymore.
+#------------------------------------------------------------------------------
+umount_safely() {
+    local dir=$1  try
+    for try in 1 2 3 4 5; do
+        is_mountpoint "$dir" || return 0
+        cmd umount --recursive "$dir"
+        is_mountpoint "$dir" || return 0
+        sleep 1
+    done
+    cmd umount --lazy "$dir"
 }
 
 #------------------------------------------------------------------------------
@@ -1015,6 +1198,99 @@ warn_luks_mapper_mismatch() {
 }
 
 #------------------------------------------------------------------------------
+# The btrfs DEFAULT subvolume of a top level mount, as a path below it
+# (e.g. "@/.snapshots/14/snapshot" on openSUSE after a snapper rollback).
+# This is what a plain mount and the booted system use, so it comes first.
+# Nothing when the default is the top level itself (ID 5), when <dir> is not
+# a top level mount, or without btrfs-progs.
+#------------------------------------------------------------------------------
+_btrfs_default_subdir() {
+    local top=$1  out
+    [ "$(findmnt -n -o FSROOT --mountpoint "$top" 2>/dev/null)" = / ] || return 1
+    out=$(btrfs subvolume get-default "$top" 2>/dev/null) || return 1
+    case $out in
+        *" path "*) echo "${out##* path }" ;;
+                 *) return 1 ;;
+    esac
+}
+
+#------------------------------------------------------------------------------
+# btrfs: is <dir> the subvolume this system boots from?  That is what its
+# own /etc/fstab mounts as "/": subvol=X or subvolid=N must be <dir>'s
+# subvolume; without them (openSUSE) the btrfs default subvolume.  Anything
+# else is a snapshot or a copy (snapper, Timeshift ...): changes there do
+# not reach the system that boots, or upset a later rollback.
+# Return 0 = yes (or not btrfs), 1 = no, 2 = cannot tell (no btrfs-progs).
+# For 1 and 2 it prints "<what dir is>|<what boots>".
+#------------------------------------------------------------------------------
+_btrfs_boot_check() {
+    local dir=$1  show path id def boot opts want
+    [ "$(stat -f -c %T "$dir" 2>/dev/null)" = btrfs ] || return 0
+    command -v btrfs &>/dev/null || { echo "?|?"; return 2; }
+
+    if ! show=$(btrfs subvolume show "$dir" 2>/dev/null); then
+        echo "a folder, not a subvolume|?"
+        return 1
+    fi
+    path=$(echo "$show" | head -n1)
+    path=${path#/}
+    id=$(echo "$show" | awk '$1 == "Subvolume" && $2 == "ID:" {print $3; exit}')
+    [ -n "$id" ] || id=5        # the top level shows no "Subvolume ID:"
+    def=$(btrfs subvolume get-default "$dir" 2>/dev/null)
+    case $def in
+        *" path "*) boot=${def##* path } ;;
+                 *) boot="(top level)" ;;
+    esac
+    def=$(echo "$def" | awk '{print $2}')
+
+    opts=$(sed 's/#.*//' "$dir/etc/fstab" 2>/dev/null | awk '$2 == "/" {print $4; exit}')
+    case ",$opts," in
+        *,subvolid=*)
+            want=${opts#*subvolid=}; want=${want%%,*}
+            [ "$want" = "$id" ] && return 0
+            boot="subvolid=$want" ;;
+        *,subvol=*)
+            want=",$opts,"; want=${want#*,subvol=}; want=${want%%,*}
+            want=${want#/}; want=${want%/}
+            [ "$want" = "$path" ] && return 0
+            boot=${want:-(top level)} ;;
+        *)
+            [ "$id" = "$def" ] && return 0 ;;
+    esac
+    echo "${path:-(top level)}|$boot"
+    return 1
+}
+
+# A Linux root that is also the subvolume its system boots from (a missing
+# btrfs command does not hide it here: chroot-rescue then says why it stops)
+_btrfs_is_boot_root() {
+    _btrfs_is_linux_root "$1" || return 1
+    _btrfs_boot_check "$1" >/dev/null
+    [ $? -ne 1 ]
+}
+
+#------------------------------------------------------------------------------
+# For the "Visiting" header: which btrfs subvolume <dir> is, and whether it
+# is the default one, with its id: "@/.snapshots/14/snapshot (default id
+# 277)", "@ (id 256)".  Nothing when <dir> is not on btrfs.
+#------------------------------------------------------------------------------
+_btrfs_subvol_note() {
+    local dir=$1  show path id def
+    [ "$(stat -f -c %T "$dir" 2>/dev/null)" = btrfs ] || return 0
+    show=$(btrfs subvolume show "$dir" 2>/dev/null) || return 0
+    path=$(echo "$show" | head -n1)
+    id=$(echo "$show" | awk '$1 == "Subvolume" && $2 == "ID:" {print $3; exit}')
+    def=$(btrfs subvolume get-default "$dir" 2>/dev/null | awk '{print $2}')
+    [ -n "$id" ] || id=5        # the top level shows no "Subvolume ID:"
+    if [ "$id" = "$def" ]; then
+        path="$path (default id $id)"
+    else
+        path="$path (id $id)"
+    fi
+    echo "$path"
+}
+
+#------------------------------------------------------------------------------
 # Find the btrfs root subvolume as a visible subdirectory of an already-
 # mounted top-level.  Prints the subvolume name and returns 0 on success.
 # Does NOT re-mount the device, so it works with LUKS/dm devices held
@@ -1022,8 +1298,14 @@ warn_luks_mapper_mismatch() {
 #------------------------------------------------------------------------------
 _btrfs_find_root_subdir() {
     local mountpoint="$1"  candidate
+    # The default subvolume first (openSUSE snapshots), then known names
+    candidate=$(_btrfs_default_subdir "$mountpoint") \
+        && _btrfs_is_boot_root "$mountpoint/$candidate" && {
+            echo "$candidate"
+            return 0
+        }
     for candidate in "@" "@root" "@rootfs" "root" "rootfs" "ROOT"; do
-        _btrfs_is_linux_root "$mountpoint/$candidate" && {
+        _btrfs_is_boot_root "$mountpoint/$candidate" && {
             echo "$candidate"
             return 0
         }
@@ -1055,7 +1337,9 @@ _btrfs_is_linux_root() {
 detect_btrfs_root_subvolume() {
     local device="$1"
     local mountpoint
-    mountpoint=$(mktemp -d /tmp/btrfs_detect_XXXXXX) || return 1
+    # Inside the top directory, not under /tmp (see main); on_exit unmounts
+    # it if the scan is interrupted here
+    mountpoint=$(mktemp -d -p "${TOP_DIR%/}" .btrfs_detect_XXXXXX) || return 1
 
     # Mount at top-level (subvolid=5) so we can see every subvolume path
     if ! mount -t btrfs -o subvolid=5 "$device" "$mountpoint" 2>/dev/null; then
@@ -1067,23 +1351,34 @@ detect_btrfs_root_subvolume() {
     local subvols
     subvols=$(btrfs subvolume list "$mountpoint" 2>/dev/null | awk '{print $NF}')
 
-    # Priority candidates -- covers Ubuntu/antiX/MX (@), openSUSE/Arch (@root),
-    # some custom setups (@rootfs, root, rootfs, ROOT) and plain top-level ("")
+    # Priority candidates -- MX/antiX/Debian/Ubuntu/Arch (@), Fedora (root),
+    # other custom setups (@root, @rootfs, rootfs, ROOT) and plain top-level
+    # ("").  Before them: the default subvolume, if one is set (openSUSE
+    # keeps the system in @/.snapshots/<N>/snapshot, the default one is the
+    # one that boots - after a rollback not the first in the list)
     local candidates=("@" "@root" "@rootfs" "root" "rootfs" "ROOT" "")
     local found_root=""
     local found=false
+
+    local def
+    if def=$(_btrfs_default_subdir "$mountpoint") \
+        && _btrfs_is_boot_root "$mountpoint/$def"; then
+        found_root=$def
+        found=true
+        candidates=()
+    fi
 
     local candidate
     for candidate in "${candidates[@]}"; do
         if [ -z "$candidate" ]; then
             # Empty candidate means: check the top-level itself
-            _btrfs_is_linux_root "$mountpoint" && {
+            _btrfs_is_boot_root "$mountpoint" && {
                 found_root=""
                 found=true
                 break
             }
         else
-            _btrfs_is_linux_root "$mountpoint/$candidate" && {
+            _btrfs_is_boot_root "$mountpoint/$candidate" && {
                 found_root="$candidate"
                 found=true
                 break
@@ -1095,7 +1390,8 @@ detect_btrfs_root_subvolume() {
     if ! $found; then
         local subvol
         for subvol in $subvols; do
-            _btrfs_is_linux_root "$mountpoint/$subvol" && {
+            # only the one its own fstab boots from, never a snapshot
+            _btrfs_is_boot_root "$mountpoint/$subvol" && {
                 found_root="$subvol"
                 found=true
                 break

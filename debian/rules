@@ -2,3 +2,7 @@
 %:
 	dh $@
 override_dh_usrlocal:
+
+# /etc/logrotate.d/chroot-rescue: the name the scripts and the changelog use
+override_dh_installlogrotate:
+	dh_installlogrotate --name=chroot-rescue

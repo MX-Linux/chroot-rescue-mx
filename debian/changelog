@@ -1,3 +1,25 @@
+chroot-rescue (0.2.6+7) mx; urgency=medium
+
+  * Fix partitions left mounted after the terminal window was closed:
+    runs in its own mount namespace with its mount folder under /run
+    (was /tmp), stops leftover processes in the chroot and unmounts
+    everything, also when busy.
+  * Fix entering an old btrfs snapshot (openSUSE, Timeshift): only the
+    subvolume the system boots from is used, others are refused with a
+    message. Its other btrfs subvolumes from fstab (/home ...) are mounted.
+  * Fix MX "@btrfs" installs not found when mounted by the file manager.
+  * Fix /etc of the system hidden in the chroot when it has no
+    /etc/resolv.conf (Fedora).
+  * Fix systems mounted at a path with spaces (e.g. /media/user/My Disk):
+    now listed and fully unmounted.
+  * Fix the host's /proc/sys/fs/binfmt_misc being unmounted on exit.
+  * Fix escape text shown at the chroot prompt of Fedora (systemd 257+).
+  * Show the program versions under the start title.
+  * Add a log in /var/log/chroot-rescue/, rotated by logrotate.
+  * Packaging: builds on bookworm and trixie (debhelper-compat 13).
+
+ -- fehlix <fehlix@mxlinux.org>  Fri, 25 Dec 2026 08:58:31 -0500
+
 chroot-rescue (0.2.6+6) mx; urgency=medium
 
   * add translations to desktop file  

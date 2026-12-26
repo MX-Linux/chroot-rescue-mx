@@ -2,12 +2,14 @@ Source: chroot-rescue
 Section: system
 Priority: optional
 Maintainer: anticapitalista <anticapitalista@riseup.net>
-Build-Depends: debhelper (>= 9.20120115)
-Standards-Version: 3.9.8
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
 Homepage: https://gitlab.com/antiX-Linux/chroot-rescue
 
 Package: chroot-rescue-mx
 Depends: cli-shell-utils
+Recommends: btrfs-progs
 Breaks: chroot-rescue
 Provides: chroot-rescue
 Architecture: all

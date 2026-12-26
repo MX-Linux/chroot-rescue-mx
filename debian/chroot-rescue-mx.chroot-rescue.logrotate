@@ -1,0 +1,14 @@
+# /etc/logrotate.d/chroot-rescue
+# Logs of chroot-rescue-scan, chroot-rescue-select and chroot-rescue
+# (chroot-rescue.log only when chroot-rescue is started directly).
+# Rarely used tools: rotate by size (about 5k per run), keep three old
+# compressed logs.
+/var/log/chroot-rescue/*.log
+{
+    size 500k
+    rotate 3
+    compress
+    missingok
+    notifempty
+    create 0644 root root
+}
